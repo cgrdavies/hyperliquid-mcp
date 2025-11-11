@@ -8,6 +8,8 @@ import sys
 from typing import Any, Optional
 
 import eth_account
+import pandas as pd
+import pandas_ta as ta
 from eth_account.signers.local import LocalAccount
 from hyperliquid.exchange import Exchange
 from hyperliquid.info import Info
@@ -602,6 +604,62 @@ class HyperliquidMCPServer:
                         "properties": {}
                     }
                 ),
+
+                # Technical Analysis
+                Tool(
+                    name="hyperliquid_calculate_indicator",
+                    description="Calculate technical analysis indicators (EMA, MACD, RSI, ATR, VWAP) for a given asset. Returns the specified number of periods with indicator values.",
+                    inputSchema={
+                        "type": "object",
+                        "properties": {
+                            "coin": {
+                                "type": "string",
+                                "description": "Asset symbol (e.g., 'BTC', 'ETH', 'SOL')"
+                            },
+                            "interval": {
+                                "type": "string",
+                                "description": "Candle interval",
+                                "enum": ["1m", "5m", "15m", "1h", "4h", "1d"]
+                            },
+                            "indicator": {
+                                "type": "string",
+                                "description": "Indicator type to calculate",
+                                "enum": ["ema", "macd", "rsi", "atr", "vwap"]
+                            },
+                            "startTime": {
+                                "type": "integer",
+                                "description": "Start time in milliseconds"
+                            },
+                            "endTime": {
+                                "type": "integer",
+                                "description": "End time in milliseconds (optional, defaults to current time)"
+                            },
+                            "returnPeriods": {
+                                "type": "integer",
+                                "description": "Number of periods/candles to return with indicator values",
+                                "minimum": 1,
+                                "default": 100
+                            },
+                            "length": {
+                                "type": "integer",
+                                "description": "Period length for EMA, RSI, or ATR (default: EMA=20, RSI=14, ATR=14)"
+                            },
+                            "fastPeriod": {
+                                "type": "integer",
+                                "description": "Fast period for MACD (default: 12)"
+                            },
+                            "slowPeriod": {
+                                "type": "integer",
+                                "description": "Slow period for MACD (default: 26)"
+                            },
+                            "signalPeriod": {
+                                "type": "integer",
+                                "description": "Signal period for MACD (default: 9)"
+                            }
+                        },
+                        "required": ["coin", "interval", "indicator", "startTime"]
+                    }
+                ),
             ]
         
         @self.server.call_tool()
@@ -628,7 +686,7 @@ class HyperliquidMCPServer:
         """Route tool calls to appropriate handlers."""
         
         # Normalize integer parameters (convert float to int if needed)
-        integer_params = ["asset", "oid", "startTime", "endTime", "twapId", "minutes"]
+        integer_params = ["asset", "oid", "startTime", "endTime", "twapId", "minutes", "returnPeriods", "length", "fastPeriod", "slowPeriod", "signalPeriod"]
         for param in integer_params:
             if param in arguments and arguments[param] is not None:
                 try:
@@ -1092,14 +1150,166 @@ class HyperliquidMCPServer:
         elif name == "hyperliquid_get_server_time":
             import time
             server_time = int(time.time() * 1000)
-            
+
             return {
                 "message": "Server time retrieved successfully",
                 "data": {
                     "serverTime": server_time
                 }
             }
-        
+
+        # Technical Analysis
+        elif name == "hyperliquid_calculate_indicator":
+            coin = arguments["coin"]
+            interval = arguments["interval"]
+            indicator = arguments["indicator"].lower()
+            start_time = int(arguments["startTime"])
+            end_time = int(arguments["endTime"]) if arguments.get("endTime") else None
+            return_periods = arguments.get("returnPeriods", 100)
+
+            # Get indicator-specific parameters with defaults
+            if indicator == "ema":
+                length = arguments.get("length", 20)
+            elif indicator == "rsi":
+                length = arguments.get("length", 14)
+            elif indicator == "atr":
+                length = arguments.get("length", 14)
+            elif indicator == "macd":
+                fast_period = arguments.get("fastPeriod", 12)
+                slow_period = arguments.get("slowPeriod", 26)
+                signal_period = arguments.get("signalPeriod", 9)
+
+            # Fetch candle data
+            # We need extra candles for indicator calculation (warmup period)
+            # For most indicators, we'll fetch more data than return_periods
+            if indicator == "macd":
+                # MACD needs slow_period + signal_period for warmup
+                warmup_multiplier = 3
+            elif indicator == "vwap":
+                # VWAP calculates from session start, no extra warmup needed
+                warmup_multiplier = 1
+            else:
+                # For other indicators (EMA, RSI, ATR), use 2x the length for warmup
+                warmup_multiplier = 2
+
+            candles = self.info.candles_snapshot(
+                coin=coin,
+                interval=interval,
+                start_time=start_time,
+                end_time=end_time
+            )
+
+            if not candles or len(candles) == 0:
+                return {
+                    "error": "No candle data available for the specified parameters",
+                    "coin": coin,
+                    "interval": interval
+                }
+
+            # Convert to DataFrame
+            df = self._candles_to_dataframe(candles)
+
+            if df.empty:
+                return {
+                    "error": "Failed to convert candles to DataFrame",
+                    "coin": coin,
+                    "interval": interval
+                }
+
+            # Calculate indicator using pandas-ta
+            try:
+                if indicator == "ema":
+                    df.ta.ema(length=length, append=True)
+                    indicator_col = f"EMA_{length}"
+                    result_data = {
+                        "indicator": "EMA",
+                        "length": length,
+                        "values": df[indicator_col].tail(return_periods).tolist(),
+                        "timestamps": df['timestamp'].tail(return_periods).tolist()
+                    }
+
+                elif indicator == "macd":
+                    df.ta.macd(fast=fast_period, slow=slow_period, signal=signal_period, append=True)
+                    macd_col = f"MACD_{fast_period}_{slow_period}_{signal_period}"
+                    signal_col = f"MACDs_{fast_period}_{slow_period}_{signal_period}"
+                    histogram_col = f"MACDh_{fast_period}_{slow_period}_{signal_period}"
+
+                    result_data = {
+                        "indicator": "MACD",
+                        "fastPeriod": fast_period,
+                        "slowPeriod": slow_period,
+                        "signalPeriod": signal_period,
+                        "macd": df[macd_col].tail(return_periods).tolist(),
+                        "signal": df[signal_col].tail(return_periods).tolist(),
+                        "histogram": df[histogram_col].tail(return_periods).tolist(),
+                        "timestamps": df['timestamp'].tail(return_periods).tolist()
+                    }
+
+                elif indicator == "rsi":
+                    df.ta.rsi(length=length, append=True)
+                    indicator_col = f"RSI_{length}"
+                    result_data = {
+                        "indicator": "RSI",
+                        "length": length,
+                        "values": df[indicator_col].tail(return_periods).tolist(),
+                        "timestamps": df['timestamp'].tail(return_periods).tolist()
+                    }
+
+                elif indicator == "atr":
+                    df.ta.atr(length=length, append=True)
+                    indicator_col = f"ATR_{length}"
+                    result_data = {
+                        "indicator": "ATR",
+                        "length": length,
+                        "values": df[indicator_col].tail(return_periods).tolist(),
+                        "timestamps": df['timestamp'].tail(return_periods).tolist()
+                    }
+
+                elif indicator == "vwap":
+                    df.ta.vwap(append=True)
+                    indicator_col = "VWAP_D"
+                    result_data = {
+                        "indicator": "VWAP",
+                        "values": df[indicator_col].tail(return_periods).tolist(),
+                        "timestamps": df['timestamp'].tail(return_periods).tolist()
+                    }
+
+                else:
+                    return {
+                        "error": f"Unknown indicator: {indicator}",
+                        "supportedIndicators": ["ema", "macd", "rsi", "atr", "vwap"]
+                    }
+
+                # Add price data for context
+                result_data["prices"] = {
+                    "open": df['open'].tail(return_periods).tolist(),
+                    "high": df['high'].tail(return_periods).tolist(),
+                    "low": df['low'].tail(return_periods).tolist(),
+                    "close": df['close'].tail(return_periods).tolist(),
+                    "volume": df['volume'].tail(return_periods).tolist()
+                }
+
+                return {
+                    "message": f"{indicator.upper()} calculated successfully for {coin}",
+                    "data": result_data,
+                    "summary": {
+                        "coin": coin,
+                        "interval": interval,
+                        "indicator": indicator.upper(),
+                        "periodsReturned": min(return_periods, len(df)),
+                        "totalCandlesFetched": len(candles)
+                    }
+                }
+
+            except Exception as e:
+                logger.error(f"Error calculating {indicator}: {e}", exc_info=True)
+                return {
+                    "error": f"Failed to calculate {indicator}: {str(e)}",
+                    "coin": coin,
+                    "interval": interval,
+                    "indicator": indicator
+                }
+
         else:
             raise ValueError(f"Unknown tool: {name}")
     
@@ -1135,7 +1345,47 @@ class HyperliquidMCPServer:
                 "status": "unknown",
                 "rawStatus": status
             }
-    
+
+    def _candles_to_dataframe(self, candles: list) -> pd.DataFrame:
+        """Convert candles to pandas DataFrame for technical analysis.
+
+        Args:
+            candles: List of candle dictionaries from Hyperliquid API
+
+        Returns:
+            DataFrame with columns: open, high, low, close, volume, timestamp
+        """
+        if not candles:
+            return pd.DataFrame()
+
+        # Extract OHLCV data from candles
+        # Hyperliquid candles format: {t: timestamp_ms, o: open, h: high, l: low, c: close, v: volume}
+        df = pd.DataFrame(candles)
+
+        # Rename columns to standard format
+        df = df.rename(columns={
+            't': 'timestamp',
+            'o': 'open',
+            'h': 'high',
+            'l': 'low',
+            'c': 'close',
+            'v': 'volume'
+        })
+
+        # Convert to numeric types
+        df['open'] = pd.to_numeric(df['open'])
+        df['high'] = pd.to_numeric(df['high'])
+        df['low'] = pd.to_numeric(df['low'])
+        df['close'] = pd.to_numeric(df['close'])
+        df['volume'] = pd.to_numeric(df['volume'])
+        df['timestamp'] = pd.to_numeric(df['timestamp'])
+
+        # Set timestamp as index
+        df['datetime'] = pd.to_datetime(df['timestamp'], unit='ms')
+        df = df.set_index('datetime')
+
+        return df
+
     async def run(self):
         """Run the MCP server."""
         async with stdio_server() as (read_stream, write_stream):

@@ -23,6 +23,8 @@ classifiers = [
 dependencies = [
     "hyperliquid-python-sdk>=0.6.0",
     "mcp>=1.0.0",
+    "pandas>=2.0.0",
+    "pandas-ta>=0.3.14b",
 ]
 
 [project.optional-dependencies]
